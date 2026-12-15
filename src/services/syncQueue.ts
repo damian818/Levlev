@@ -78,12 +78,20 @@ export function enqueueMutation(type: QueuedMutationType, payload: any): void {
   let updatedQueue = [...currentQueue];
 
   if (type === 'SAVE_ALL') {
-    // If a full data save is already queued, replace it with the newer snapshot
+    // If a full data save is already queued, keep it as the base and overlay the
+    // newer snapshot. Replacing it outright (the old behaviour) dropped rows
+    // that only existed in the queued snapshot: the state drops a row the pull
+    // does not return, a later save enqueues a payload without it, and the row
+    // is gone for good. Union by id instead; tombstones still filter resurrects
+    // on save and the server rejects them anyway.
+    const existingSaveAll = updatedQueue.find(m => m.type === 'SAVE_ALL');
     updatedQueue = updatedQueue.filter(m => m.type !== 'SAVE_ALL');
     updatedQueue.push({
       id: mutationId,
       type,
-      payload,
+      payload: existingSaveAll
+        ? coalesceSaveAllPayloads(existingSaveAll.payload, payload)
+        : payload,
       timestamp: Date.now(),
       retryCount: 0,
     });
@@ -120,6 +128,37 @@ export function enqueueMutation(type: QueuedMutationType, payload: any): void {
 
   saveSyncQueue(updatedQueue);
   console.log(`[SyncQueue] Enqueued mutation ${type} (queue size: ${updatedQueue.length})`);
+}
+
+/**
+ * Union of two SAVE_ALL payloads: transactions merged by id (the newer payload
+ * wins per id, rows only present in the older one are kept) and deletedTxIds
+ * unioned. Pure so it can be tested without localStorage.
+ */
+export function coalesceSaveAllPayloads(existing: any, next: any): any {
+  const base = existing && typeof existing === 'object' ? existing : {};
+  const incoming = next && typeof next === 'object' ? next : {};
+  const olderTxs: any[] = Array.isArray(base.transactions) ? base.transactions : [];
+  const newerTxs: any[] = Array.isArray(incoming.transactions) ? incoming.transactions : [];
+
+  const byId = new Map<string, any>();
+  olderTxs.forEach(t => { if (t && t.id) byId.set(t.id, t); });
+  newerTxs.forEach(t => { if (t && t.id) byId.set(t.id, t); });
+
+  const olderDeleted: string[] = Array.isArray(base.settings?.deletedTxIds) ? base.settings.deletedTxIds : [];
+  const newerDeleted: string[] = Array.isArray(incoming.settings?.deletedTxIds) ? incoming.settings.deletedTxIds : [];
+  const deletedTxIds = Array.from(new Set([...olderDeleted, ...newerDeleted])).slice(-1000);
+
+  return {
+    ...base,
+    ...incoming,
+    transactions: Array.from(byId.values()),
+    settings: {
+      ...(base.settings || {}),
+      ...(incoming.settings || {}),
+      deletedTxIds,
+    },
+  };
 }
 
 export function removeMutation(id: string): void {

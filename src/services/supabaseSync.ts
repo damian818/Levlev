@@ -203,30 +203,59 @@ export async function fetchSyncFingerprint(): Promise<string | null> {
   return fetchSyncFingerprintWithClient(client);
 }
 
+/**
+ * Cheap change signal: `user_settings.updated_at` (bumped by every write path)
+ * plus the max id of each append-only table.
+ *
+ * The previous version counted rows with `count: 'exact'` on transactions. On
+ * production that probe measured ~9.2 s for 4.3k rows, so the first sync of a
+ * session took 15-60 s. A row created inside that window was not saved until
+ * the pull finished (the autosave is gated on hasInitialSynced), which is how a
+ * row can be typed, seen on screen and never reach the cloud. Max-id lookups
+ * and the settings timestamp are index scans and cost milliseconds.
+ */
+export function buildSyncFingerprint(parts: {
+  updatedAt?: string | null;
+  maxTxId?: string | null;
+  maxTombstoneId?: string | null;
+  settingsError?: boolean;
+  txError?: boolean;
+  tombstoneError?: boolean;
+}): string {
+  const updatedAt = parts.settingsError ? 'settings-error' : (parts.updatedAt ?? 'no-settings-row');
+  const maxTx = parts.txError ? 'tx-error' : (parts.maxTxId ?? 'none');
+  const maxDel = parts.tombstoneError ? 'del-error' : (parts.maxTombstoneId ?? 'none');
+  return `${updatedAt}|tx:${maxTx}|del:${maxDel}`;
+}
+
 /** Same as fetchSyncFingerprint with an injectable client (used by isolated tests). */
 export async function fetchSyncFingerprintWithClient(client: NonNullable<ReturnType<typeof getSupabaseClient>>): Promise<string | null> {
   const { data: { session } } = await client.auth.getSession();
   if (!session?.user) return null;
 
   try {
-    const [setRes, txRes, delRes, attRes] = await Promise.all([
+    const [setRes, txRes, delRes] = await Promise.all([
       client.from('user_settings').select('updated_at').eq('user_id', session.user.id).maybeSingle(),
-      client.from('transactions').select('id', { count: 'exact', head: true }),
-      client.from('deleted_transactions').select('id', { count: 'exact', head: true }),
-      client.from('transaction_attachments').select('id', { count: 'exact', head: true }),
+      client.from('transactions').select('id').order('id', { ascending: false }).limit(1),
+      client.from('deleted_transactions').select('id').order('id', { ascending: false }).limit(1),
     ]);
 
     // If every probe failed we cannot know the cloud state: let the caller fall
     // back to a full pull instead of trusting a fingerprint built from nothing.
-    if (setRes.error && txRes.error && delRes.error && attRes.error) return null;
+    if (setRes.error && txRes.error && delRes.error) return null;
 
     // A failing probe contributes a constant, so it degrades (stops detecting
     // that table's changes) without ever producing false "changed" signals.
-    const updatedAt = setRes.error ? 'settings-error' : (setRes.data?.updated_at ?? 'no-settings-row');
-    const txCount = txRes.error ? 'count-error' : String(txRes.count ?? 0);
-    const delCount = delRes.error ? 'count-error' : String(delRes.count ?? 0);
-    const attCount = attRes.error ? 'count-error' : String(attRes.count ?? 0);
-    return `${updatedAt}|tx:${txCount}|del:${delCount}|att:${attCount}`;
+    const txRow: any = Array.isArray(txRes.data) ? txRes.data[0] : null;
+    const delRow: any = Array.isArray(delRes.data) ? delRes.data[0] : null;
+    return buildSyncFingerprint({
+      updatedAt: (setRes.data as any)?.updated_at ?? null,
+      maxTxId: txRow?.id ? String(txRow.id) : null,
+      maxTombstoneId: delRow?.id ? String(delRow.id) : null,
+      settingsError: !!setRes.error,
+      txError: !!txRes.error,
+      tombstoneError: !!delRes.error,
+    });
   } catch {
     return null;
   }
@@ -389,7 +418,14 @@ export async function fetchUserDataWithClient(client: NonNullable<ReturnType<typ
 
     const rawTxRows: any[] = Array.from(rawTxRowsMap.values());
 
-    const deletedIds = mergeDeletedTxIds(userSettings?.deletedTxIds);
+    // Settings-document tombstones plus the append-only server table, so a
+    // delete recorded by the delete_transactions RPC on another device is
+    // honoured even before that device rewrites the settings document.
+    const serverTombstones = await fetchServerTombstoneIds(client);
+    const deletedIds = mergeDeletedTxIds([
+      ...(Array.isArray(userSettings?.deletedTxIds) ? userSettings!.deletedTxIds! : []),
+      ...serverTombstones,
+    ]);
     const transactions: Transaction[] = rawTxRows
       .filter((row: any) => {
         const rowId = row.id || '';
@@ -703,6 +739,84 @@ export async function reconcileTxLinksAfterWrite(client: any, userId: string, li
   return 'gave-up';
 }
 
+function resolveSyncId(itemId: string | undefined | null, currentUserId: string, ownerHint?: string) {
+  if (!itemId) {
+    const owner = ownerHint || currentUserId;
+    return { id: `${owner}_${Math.random().toString(36).substring(2)}`, userId: owner };
+  }
+  if (itemId.includes('_')) {
+    const parts = itemId.split('_');
+    if (parts[0].length === 36) {
+      // Looks like a valid UUID prefix
+      return { id: itemId, userId: parts[0] };
+    }
+  }
+  const owner = ownerHint || currentUserId;
+  return { id: `${owner}_${itemId}`, userId: owner };
+}
+
+/** Map an app transaction to its Supabase row (shared by saveAll and the delta upsert). */
+function mapTransactionRow(
+  t: Transaction,
+  userId: string,
+  accountOwnerMap: Record<string, string>,
+  firstForeignOwner?: string
+) {
+  const ownerHint = (t.account ? accountOwnerMap[t.account] : undefined) || firstForeignOwner;
+  const { id: rowId, userId: targetUserId } = resolveSyncId(t.id, userId, ownerHint);
+  
+  let safeInstallmentNum: number | null = t.installmentNumber || null;
+  let safeTotalInstallments: number | null = t.totalInstallments || null;
+  let safeInstallments: number | null = null;
+
+  if (typeof t.installments === 'string' && t.installments.includes('/')) {
+    const parts = t.installments.split('/');
+    if (safeInstallmentNum === null) {
+      const n = parseInt(parts[0], 10);
+      if (!isNaN(n)) safeInstallmentNum = n;
+    }
+    if (safeTotalInstallments === null) {
+      const total = parseInt(parts[1], 10);
+      if (!isNaN(total)) safeTotalInstallments = total;
+    }
+  } else if (typeof t.installments === 'string') {
+     const num = parseInt(t.installments, 10);
+     safeInstallments = !isNaN(num) ? num : null;
+  } else if (typeof t.installments === 'number') {
+     safeInstallments = t.installments;
+  }
+  
+  // Use totalInstallments as the legacy "installments" column value for backwards compatibility
+  const finalLegacyInstallments = safeTotalInstallments !== null ? safeTotalInstallments : safeInstallments;
+
+  const rawAmount = (t.amount !== undefined && t.amount !== null && t.amount > 0) ? t.amount : ((t.transferAmount && t.transferAmount > 0) ? t.transferAmount : (t.amount || 0));
+  const cleanAmount = Math.round(rawAmount * 100) / 100;
+  const cleanAccount = t.account ? t.account.replace(' (Shared)', '') : 'Main';
+  const cleanToAccount = t.toAccount ? t.toAccount.replace(' (Shared)', '') : null;
+
+  return {
+    id: rowId,
+    user_id: targetUserId,
+    date: t.date,
+    title: t.title,
+    amount: cleanAmount,
+    currency: t.currency || 'ARS',
+    category: t.category || 'General',
+    account: cleanAccount,
+    type: t.type,
+    to_account: cleanToAccount,
+    installments: finalLegacyInstallments,
+    installment_number: safeInstallmentNum,
+    total_installments: safeTotalInstallments,
+    statement_close_date: t.statementCloseDate || null,
+    transfer_amount: t.transferAmount !== undefined && t.transferAmount !== null ? Math.round(t.transferAmount * 100) / 100 : null,
+    transfer_currency: t.transferCurrency || null,
+    receive_amount: t.receiveAmount !== undefined && t.receiveAmount !== null ? Math.round(t.receiveAmount * 100) / 100 : null,
+    receive_currency: t.receiveCurrency || null,
+    notes: t.description || null,
+  };
+}
+
 export async function saveAllUserDataWithClient(
   client: SupabaseClient,
   userId: string,
@@ -710,22 +824,6 @@ export async function saveAllUserDataWithClient(
   options?: { skipEnqueue?: boolean }
 ): Promise<boolean> {
   try {
-    // Helper to preserve shared row IDs and user_ids
-    const resolveSyncId = (itemId: string | undefined | null, currentUserId: string, ownerHint?: string) => {
-      if (!itemId) {
-        const owner = ownerHint || currentUserId;
-        return { id: `${owner}_${Math.random().toString(36).substring(2)}`, userId: owner };
-      }
-      if (itemId.includes('_')) {
-        const parts = itemId.split('_');
-        if (parts[0].length === 36) {
-          // Looks like a valid UUID prefix
-          return { id: itemId, userId: parts[0] };
-        }
-      }
-      const owner = ownerHint || currentUserId;
-      return { id: `${owner}_${itemId}`, userId: owner };
-    };
 
     const accountOwnerMap: Record<string, string> = {};
     let firstForeignOwner: string | undefined = undefined;
@@ -775,61 +873,7 @@ export async function saveAllUserDataWithClient(
     const activeTransactions = filterActiveTransactions(data.transactions, tombstoneUnion);
 
     if (activeTransactions.length > 0) {
-      const txRows = activeTransactions.map(t => {
-        const ownerHint = (t.account ? accountOwnerMap[t.account] : undefined) || firstForeignOwner;
-        const { id: rowId, userId: targetUserId } = resolveSyncId(t.id, userId, ownerHint);
-        
-        let safeInstallmentNum: number | null = t.installmentNumber || null;
-        let safeTotalInstallments: number | null = t.totalInstallments || null;
-        let safeInstallments: number | null = null;
-
-        if (typeof t.installments === 'string' && t.installments.includes('/')) {
-          const parts = t.installments.split('/');
-          if (safeInstallmentNum === null) {
-            const n = parseInt(parts[0], 10);
-            if (!isNaN(n)) safeInstallmentNum = n;
-          }
-          if (safeTotalInstallments === null) {
-            const total = parseInt(parts[1], 10);
-            if (!isNaN(total)) safeTotalInstallments = total;
-          }
-        } else if (typeof t.installments === 'string') {
-           const num = parseInt(t.installments, 10);
-           safeInstallments = !isNaN(num) ? num : null;
-        } else if (typeof t.installments === 'number') {
-           safeInstallments = t.installments;
-        }
-        
-        // Use totalInstallments as the legacy "installments" column value for backwards compatibility
-        const finalLegacyInstallments = safeTotalInstallments !== null ? safeTotalInstallments : safeInstallments;
-
-        const rawAmount = (t.amount !== undefined && t.amount !== null && t.amount > 0) ? t.amount : ((t.transferAmount && t.transferAmount > 0) ? t.transferAmount : (t.amount || 0));
-        const cleanAmount = Math.round(rawAmount * 100) / 100;
-        const cleanAccount = t.account ? t.account.replace(' (Shared)', '') : 'Main';
-        const cleanToAccount = t.toAccount ? t.toAccount.replace(' (Shared)', '') : null;
-
-        return {
-          id: rowId,
-          user_id: targetUserId,
-          date: t.date,
-          title: t.title,
-          amount: cleanAmount,
-          currency: t.currency || 'ARS',
-          category: t.category || 'General',
-          account: cleanAccount,
-          type: t.type,
-          to_account: cleanToAccount,
-          installments: finalLegacyInstallments,
-          installment_number: safeInstallmentNum,
-          total_installments: safeTotalInstallments,
-          statement_close_date: t.statementCloseDate || null,
-          transfer_amount: t.transferAmount !== undefined && t.transferAmount !== null ? Math.round(t.transferAmount * 100) / 100 : null,
-          transfer_currency: t.transferCurrency || null,
-          receive_amount: t.receiveAmount !== undefined && t.receiveAmount !== null ? Math.round(t.receiveAmount * 100) / 100 : null,
-          receive_currency: t.receiveCurrency || null,
-          notes: t.description || null,
-        };
-      });
+      const txRows = activeTransactions.map(t => mapTransactionRow(t, userId, accountOwnerMap, firstForeignOwner));
 
       const batchSize = 250;
       for (let i = 0; i < txRows.length; i += batchSize) {
@@ -1615,5 +1659,110 @@ export async function deleteAllUserDataFromSupabase(): Promise<boolean> {
   } catch (err) {
     console.error('Error deleting user data from Supabase:', err);
     return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Delta upsert: write only the rows this device created or edited, and confirm
+// they exist in the cloud before they leave the pending set.
+//
+// saveAllUserDataWithClient re-uploads the whole state in batches and confirms
+// nothing; a session that closes mid-save loses the new row with no error and
+// no tombstone (Premium Kosher, 2026-12-14). This path is small and verified:
+// one batch, then a select of the ids that were just written.
+// ---------------------------------------------------------------------------
+
+export interface DeltaUpsertResult {
+  ok: boolean;
+  /** Cloud ids confirmed present after the write. */
+  confirmed: string[];
+  /** Ids (as sent by the app) that were skipped or not confirmed. */
+  missing: string[];
+}
+
+export async function upsertTransactionsToSupabase(
+  rows: Transaction[],
+  options: { accounts?: AccountItem[]; userId?: string; client?: SupabaseClient } = {}
+): Promise<DeltaUpsertResult> {
+  const wanted = (rows || []).filter((t) => t && !!t.id);
+  const attempted = wanted.map((t) => t.id);
+  if (wanted.length === 0) return { ok: true, confirmed: [], missing: [] };
+  if (!isNetworkOnline()) return { ok: false, confirmed: [], missing: attempted };
+
+  const client = options.client || getSupabaseClient();
+  if (!client) return { ok: false, confirmed: [], missing: attempted };
+
+  try {
+    const { data: { session } } = await client.auth.getSession();
+    const userId = session?.user?.id || options.userId;
+    if (!userId) {
+      // No session is not success: the caller must keep the rows pending.
+      console.warn('[SupabaseSync] Delta upsert skipped: no authenticated session.');
+      return { ok: false, confirmed: [], missing: attempted };
+    }
+
+    const serverTombstones = await fetchServerTombstoneIds(client);
+    const tombstones = unionTombstones(getDeletedTxIds(), serverTombstones);
+    const active = filterActiveTransactions(wanted, tombstones);
+    if (active.length === 0) {
+      // Every row is tombstoned: deleted on purpose on another device.
+      return { ok: true, confirmed: [], missing: [] };
+    }
+
+    const accountOwnerMap: Record<string, string> = {};
+    let firstForeignOwner: string | undefined;
+    (options.accounts || []).forEach((a) => {
+      if (a && a.id && a.id.includes('_')) {
+        const parts = a.id.split('_');
+        if (parts[0].length === 36) {
+          accountOwnerMap[a.name] = parts[0];
+          if (parts[0] !== userId && !firstForeignOwner) firstForeignOwner = parts[0];
+        }
+      }
+    });
+
+    const payload = active.map((t) => mapTransactionRow(t, userId, accountOwnerMap, firstForeignOwner));
+    const ids = payload.map((r) => r.id);
+
+    const batchSize = 250;
+    let wrote = true;
+    for (let i = 0; i < payload.length; i += batchSize) {
+      const batch = payload.slice(i, i + batchSize);
+      const { error } = await client.from('transactions').upsert(batch, { onConflict: 'id' });
+      if (!error) continue;
+      if (error.message?.includes('is tombstoned')) {
+        // Deleted on another device: record it so this row drops out locally too.
+        mergeDeletedTxIds(ids);
+        continue;
+      }
+      // Strip columns an older deployed schema may not have, then retry once.
+      const fallback = batch.map(({ transfer_amount, transfer_currency, receive_amount, receive_currency, statement_close_date, ...rest }) => rest);
+      const { error: fbErr } = await client.from('transactions').upsert(fallback, { onConflict: 'id' });
+      if (fbErr) {
+        console.warn('[SupabaseSync] Delta upsert failed:', fbErr.message || fbErr);
+        wrote = false;
+      }
+    }
+
+    // Confirm what actually landed: only confirmed rows leave the pending set.
+    const confirmed: string[] = [];
+    for (let i = 0; i < ids.length; i += 200) {
+      const slice = ids.slice(i, i + 200);
+      const { data: found, error: findErr } = await client.from('transactions').select('id').in('id', slice);
+      if (findErr || !Array.isArray(found)) continue;
+      found.forEach((r: any) => { if (r?.id) confirmed.push(String(r.id)); });
+    }
+
+    if (confirmed.length > 0) {
+      // Let other devices' fingerprint notice this write.
+      await touchSettingsUpdatedAt(client, userId);
+    }
+
+    const confirmedSet = new Set(confirmed);
+    const missing = attempted.filter((id) => !confirmedSet.has(id) && !confirmedSet.has(`${userId}_${id}`));
+    return { ok: wrote && missing.length === 0, confirmed, missing };
+  } catch (e) {
+    console.warn('[SupabaseSync] Delta upsert error:', e);
+    return { ok: false, confirmed: [], missing: attempted };
   }
 }

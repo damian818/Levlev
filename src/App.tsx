@@ -15,7 +15,9 @@ import { useBrowserNotifications } from './hooks/useBrowserNotifications';
 import { initializeGlobalFxRates } from './utils/currencyUtils';
 import { persistAttachmentDataUrl, retrieveAttachmentDataUrl } from './utils/attachmentStorage';
 import { getSupabaseClient, signInWithGoogle, signOutFromSupabase } from './lib/supabase';
-import { fetchUserDataFromSupabase, fetchSyncFingerprint, SYNC_FINGERPRINT_KEY, isRepeatPulledPayload, rememberPulledPayloadKey, saveAllUserDataToSupabase, deleteAllUserDataFromSupabase, deleteTransactionFromSupabase, deleteCategoryFromSupabase, deleteAccountFromSupabase, getDeletedTxIds, mergeDeletedTxIds, addDeletedTxIds, executeQueuedMutation } from './services/supabaseSync';
+import { fetchUserDataFromSupabase, fetchSyncFingerprint, SYNC_FINGERPRINT_KEY, isRepeatPulledPayload, rememberPulledPayloadKey, saveAllUserDataToSupabase, deleteAllUserDataFromSupabase, deleteTransactionFromSupabase, deleteCategoryFromSupabase, deleteAccountFromSupabase, getDeletedTxIds, mergeDeletedTxIds, addDeletedTxIds, executeQueuedMutation, upsertTransactionsToSupabase } from './services/supabaseSync';
+import { getPendingUploadIds, addPendingUploadIds, clearPendingUploadIds, cleanTxId } from './services/pendingUploads';
+import { mergeLocalTransactions } from './services/syncMerge';
 import { initSyncQueueAutoFlush, flushSyncQueue, subscribeToSyncQueue, getSyncQueue } from './services/syncQueue';
 import { Navbar } from './components/Navbar';
 
@@ -687,6 +689,10 @@ export default function App() {
     accountName: string;
     statementCloseDate?: string;
   }) => {
+    registerPendingUploads([
+      ...newTransactions.map(t => t.id),
+      ...updatedTransactions.map(t => t.id),
+    ]);
     setTransactions(prev => {
       const updatedMap = new Map(updatedTransactions.map(t => [t.id, t]));
       const modified = prev.map(t => updatedMap.get(t.id) || t);
@@ -703,6 +709,16 @@ export default function App() {
   const hasHandledShareRef = useRef(false);
   const lastAddedTxRef = useRef<{ txHash: string; time: number } | null>(null);
   const locallyCreatedTxIdsRef = useRef<Set<string>>(new Set());
+  // Rows created or edited here that Supabase has not confirmed yet. Persisted
+  // (see services/pendingUploads) so a row survives a reload if its upload never
+  // landed: the pull merge used to discard those silently.
+  const [pendingUploadIds, setPendingUploadIds] = useState<string[]>(() => Array.from(getPendingUploadIds()));
+  const pendingFlushInFlightRef = useRef(false);
+  const flushPendingUploadsRef = useRef<(() => void) | null>(null);
+  const registerPendingUploads = React.useCallback((ids: Array<string | undefined | null>) => {
+    const next = addPendingUploadIds(ids);
+    setPendingUploadIds(Array.from(next));
+  }, []);
 
   // Parse incoming data from Web Share Target API
   useEffect(() => {
@@ -914,25 +930,21 @@ export default function App() {
       const skipMerge = !!payloadKey && isRepeatPulledPayload(payloadKey);
       if (data && !skipMerge) {
         rememberPulledPayloadKey(payloadKey);
+        // Rows the pull returned are confirmed in the cloud: stop retrying them.
+        const confirmedByPull = (data.transactions || []).map(t => (t && t.id) || '').filter(Boolean);
+        if (confirmedByPull.length > 0) {
+          const beforePending = getPendingUploadIds();
+          const afterPending = clearPendingUploadIds(confirmedByPull);
+          if (afterPending.size !== beforePending.size) setPendingUploadIds(Array.from(afterPending));
+        }
         setTransactions(prev => {
           // Cloud tombstones merged into local storage
           const deletedIds = mergeDeletedTxIds(data.settings?.deletedTxIds);
-          const remoteTxs = (data.transactions || []).filter(t => {
-            if (!t.id) return false;
-            if (deletedIds.has(t.id)) return false;
-            const clean = t.id.includes('_') ? t.id.split('_').slice(1).join('_') : t.id;
-            return !deletedIds.has(clean);
-          });
-          
-          const remoteIdMap = new Map<string, Transaction>();
+          const remoteTxs = (data.transactions || []).filter(t => !!t.id);
           remoteTxs.forEach(t => {
-            remoteIdMap.set(t.id, t);
             locallyCreatedTxIdsRef.current.delete(t.id);
-            if (t.id.includes('_')) {
-              const clean = t.id.split('_').slice(1).join('_');
-              remoteIdMap.set(clean, t);
-              locallyCreatedTxIdsRef.current.delete(clean);
-            }
+            const clean = t.id.includes('_') ? t.id.split('_').slice(1).join('_') : t.id;
+            locallyCreatedTxIdsRef.current.delete(clean);
           });
 
           // Offline sync queue ids
@@ -949,22 +961,20 @@ export default function App() {
             }
           });
 
-          // STRICT PENDING LOCAL: Only retain transactions created during the current session
-          // or pending in the offline mutation queue, AND never if tombstoned.
-          // Stale entries from localStorage that are missing from cloud are discarded!
-          const pendingLocal = prev.filter(t => {
-            if (!t.id) return false;
-            if (deletedIds.has(t.id)) return false;
-            const clean = t.id.includes('_') ? t.id.split('_').slice(1).join('_') : t.id;
-            if (deletedIds.has(clean)) return false;
-            if (remoteIdMap.has(t.id) || remoteIdMap.has(clean)) return false;
-
-            const isLocallyCreated = locallyCreatedTxIdsRef.current.has(t.id) || locallyCreatedTxIdsRef.current.has(clean);
-            const isQueued = queuedNewTxIds.has(t.id) || queuedNewTxIds.has(clean);
-            return isLocallyCreated || isQueued;
+          // A local row survives the pull unless it is tombstoned. Absence from
+          // the cloud is NOT proof of a deletion: deletions leave tombstones and
+          // the server rejects resurrects, so the old "discard anything missing"
+          // rule only destroyed rows whose upload never landed.
+          const merged = mergeLocalTransactions({
+            prev,
+            remote: remoteTxs,
+            tombstones: deletedIds,
+            pendingIds: getPendingUploadIds(),
+            sessionCreatedIds: locallyCreatedTxIdsRef.current,
+            queuedIds: queuedNewTxIds,
+            keepLocalMissing: true,
           });
 
-          const merged = [...pendingLocal, ...remoteTxs];
           if (syncJsonEqual(prev, merged)) return prev;
           try {
             localStorage.setItem('finance_app_transactions', JSON.stringify(merged));
@@ -1609,11 +1619,69 @@ export default function App() {
       });
   }, []);
 
+  // Fast path for rows created or edited on this device: upsert only those rows
+  // and confirm them, instead of waiting for the 1s debounce plus the ~29s
+  // full-state upload. Deliberately NOT gated on hasInitialSynced: a row typed
+  // while the first pull is still running used to wait for the pull to finish
+  // and was lost if the tab closed first (Premium Kosher, 2026-12-14).
+  const flushPendingUploads = React.useCallback(async () => {
+    if (!authUser || pendingFlushInFlightRef.current) return;
+    const pending = getPendingUploadIds();
+    if (pending.size === 0) return;
+    const rows = transactions.filter(t => t && t.id && (pending.has(t.id) || pending.has(cleanTxId(t.id))));
+    if (rows.length === 0) return;
+    pendingFlushInFlightRef.current = true;
+    try {
+      const result = await upsertTransactionsToSupabase(rows, { accounts });
+      if (result.confirmed.length > 0) {
+        const next = clearPendingUploadIds(result.confirmed);
+        setPendingUploadIds(Array.from(next));
+      }
+    } catch (e) {
+      console.warn('[Sync] Pending upload attempt failed; will retry.', e);
+    } finally {
+      pendingFlushInFlightRef.current = false;
+    }
+  }, [authUser, transactions, accounts]);
+  flushPendingUploadsRef.current = flushPendingUploads;
+
+  // Attempt as soon as a row is registered as pending.
+  useEffect(() => {
+    if (pendingUploadIds.length === 0) return;
+    void flushPendingUploads();
+  }, [pendingUploadIds, flushPendingUploads]);
+
+  // Retry while anything is still pending (network drop, missing session).
+  // Every 60s: the first attempt is immediate, so this is only the safety net
+  // and must stay cheap for the Supabase free plan.
+  useEffect(() => {
+    if (!authUser || pendingUploadIds.length === 0) return;
+    const timer = setInterval(() => { void flushPendingUploads(); }, 60000);
+    return () => clearInterval(timer);
+  }, [authUser, pendingUploadIds, flushPendingUploads]);
+
+  // Best effort on the way out. The row also stays persisted, so the next
+  // session retries it if this attempt does not finish.
+  useEffect(() => {
+    const onHidden = () => {
+      if (getPendingUploadIds().size > 0) flushPendingUploadsRef.current?.();
+    };
+    const onVisibility = () => { if (document.visibilityState === 'hidden') onHidden(); };
+    window.addEventListener('pagehide', onHidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', onHidden);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
   // Save changes to Supabase when user is authenticated
   useEffect(() => {
     if (!authUser || !hasInitialSynced) return;
     const timer = setTimeout(() => {
-      saveAllUserDataToSupabase({
+      // A false return means the save did not reach the cloud (no session, network
+      // error). Pending rows stay persisted and the delta path retries them.
+      void saveAllUserDataToSupabase({
         transactions,
         categories,
         accounts,
@@ -1646,6 +1714,8 @@ export default function App() {
           reportSettings,
           deletedTxIds: Array.from(getDeletedTxIds()).slice(-1000),
         },
+      }).then(ok => {
+        if (!ok) console.warn('[Sync] full save was not applied; pending rows stay queued for retry.');
       });
     }, 1000);
     return () => clearTimeout(timer);
@@ -1718,6 +1788,7 @@ export default function App() {
         };
 
         locallyCreatedTxIdsRef.current.add(adjustTx.id);
+        registerPendingUploads([adjustTx.id]);
 
         setTransactions(prev => {
           const updatedTxs = [adjustTx, ...prev];
@@ -1789,6 +1860,8 @@ export default function App() {
         idSet.add(id.split('_').slice(1).join('_'));
       }
     });
+    // An edit must reach the cloud even if the original upload never landed.
+    registerPendingUploads(ids);
 
     setTransactions(prev => {
       const updated = prev.map(t => {
@@ -1862,6 +1935,8 @@ export default function App() {
         }
       }
     });
+    // Persist the ids so the row is retried until Supabase confirms it.
+    registerPendingUploads(txArray.map(t => t.id));
 
     const now = Date.now();
     // Guard against rapid duplicate submission of identical transactions
