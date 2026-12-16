@@ -228,14 +228,24 @@ export function buildSyncFingerprint(parts: {
   return `${updatedAt}|tx:${maxTx}|del:${maxDel}`;
 }
 
-/** Same as fetchSyncFingerprint with an injectable client (used by isolated tests). */
-export async function fetchSyncFingerprintWithClient(client: NonNullable<ReturnType<typeof getSupabaseClient>>): Promise<string | null> {
-  const { data: { session } } = await client.auth.getSession();
-  if (!session?.user) return null;
+export interface FingerprintParts {
+  updatedAt?: string | null;
+  maxTxId?: string | null;
+  maxTombstoneId?: string | null;
+  settingsError?: boolean;
+  txError?: boolean;
+  tombstoneError?: boolean;
+}
 
+/** The three probes behind the change signal. Shared by the pull gate and by
+ * the post-save fingerprint store so both read the same thing. */
+export async function readFingerprintParts(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  userId: string,
+): Promise<FingerprintParts | null> {
   try {
     const [setRes, txRes, delRes] = await Promise.all([
-      client.from('user_settings').select('updated_at').eq('user_id', session.user.id).maybeSingle(),
+      client.from('user_settings').select('updated_at').eq('user_id', userId).maybeSingle(),
       client.from('transactions').select('id').order('id', { ascending: false }).limit(1),
       client.from('deleted_transactions').select('id').order('id', { ascending: false }).limit(1),
     ]);
@@ -248,16 +258,60 @@ export async function fetchSyncFingerprintWithClient(client: NonNullable<ReturnT
     // that table's changes) without ever producing false "changed" signals.
     const txRow: any = Array.isArray(txRes.data) ? txRes.data[0] : null;
     const delRow: any = Array.isArray(delRes.data) ? delRes.data[0] : null;
-    return buildSyncFingerprint({
+    return {
       updatedAt: (setRes.data as any)?.updated_at ?? null,
       maxTxId: txRow?.id ? String(txRow.id) : null,
       maxTombstoneId: delRow?.id ? String(delRow.id) : null,
       settingsError: !!setRes.error,
       txError: !!txRes.error,
       tombstoneError: !!delRes.error,
-    });
+    };
   } catch {
     return null;
+  }
+}
+
+/** Same as fetchSyncFingerprint with an injectable client (used by isolated tests). */
+export async function fetchSyncFingerprintWithClient(client: NonNullable<ReturnType<typeof getSupabaseClient>>): Promise<string | null> {
+  const { data: { session } } = await client.auth.getSession();
+  if (!session?.user) return null;
+  const parts = await readFingerprintParts(client, session.user.id);
+  if (!parts) return null;
+  return buildSyncFingerprint(parts);
+}
+
+/**
+ * Egress (Supabase free plan): our own save changes the cloud fingerprint
+ * because of us, so every open tab pulls the whole dataset back (~7 MB) on its
+ * next 45s tick. Storing the fresh fingerprint here makes that tick skip the
+ * pull that our own write caused.
+ *
+ * Safety: the fingerprint is stored only when the newest transaction and
+ * tombstone rows are ones we just uploaded. If a newer id appears, another
+ * device wrote while we were saving, the pull has to run, and nothing from the
+ * other device gets skipped.
+ */
+export async function rememberFingerprintAfterOwnWrite(
+  client: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  userId: string,
+  knownTxIds: Set<string>,
+  knownTombstoneIds: Set<string>,
+): Promise<boolean> {
+  if (typeof localStorage === 'undefined') return false;
+  const parts = await readFingerprintParts(client, userId);
+  if (!parts) return false;
+  const isKnown = (id: string | null | undefined, known: Set<string>): boolean => {
+    if (!id) return true;
+    const clean = id.includes('_') ? id.split('_').slice(1).join('_') : id;
+    return known.has(id) || known.has(clean);
+  };
+  if (!isKnown(parts.maxTxId, knownTxIds)) return false;
+  if (!isKnown(parts.maxTombstoneId, knownTombstoneIds)) return false;
+  try {
+    localStorage.setItem(SYNC_FINGERPRINT_KEY, buildSyncFingerprint(parts));
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -1225,6 +1279,26 @@ export async function saveAllUserDataWithClient(
       });
       const uniqueQueryIds = Array.from(new Set(queryIds));
       await client.from('transactions').delete().in('id', uniqueQueryIds);
+    }
+
+    // Egress: this save just changed the cloud fingerprint. Remember it so the
+    // next 45s tick of every open tab does not pull the whole dataset back.
+    try {
+      const knownTxIds = new Set<string>();
+      (data.transactions || []).forEach(t => {
+        if (!t || !t.id) return;
+        knownTxIds.add(t.id);
+        knownTxIds.add(t.id.includes('_') ? t.id.split('_').slice(1).join('_') : t.id);
+      });
+      const knownTombstones = new Set<string>();
+      pendingDeleted.forEach(id => {
+        if (!id) return;
+        knownTombstones.add(id);
+        knownTombstones.add(id.includes('_') ? id.split('_').slice(1).join('_') : id);
+      });
+      await rememberFingerprintAfterOwnWrite(client, userId, knownTxIds, knownTombstones);
+    } catch {
+      // Never let the fingerprint bookkeeping break a save that already landed.
     }
 
     return true;
