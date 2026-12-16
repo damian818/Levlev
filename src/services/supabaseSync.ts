@@ -323,6 +323,10 @@ export async function rememberFingerprintAfterOwnWrite(
  * transaction_attachments rows. On production it measured ~0.7 MB per 1000
  * rows, over half of the whole pull. The attachments modal fetches the image
  * bytes when it opens.
+ *
+ * Every column here must exist in the table: PostgREST answers 400 for an
+ * unknown column and the whole pull fails. `plan_id` does not exist on
+ * production (the row mapper reads it defensively and gets undefined).
  */
 const TX_PULL_COLUMNS = [
   'id',
@@ -344,7 +348,6 @@ const TX_PULL_COLUMNS = [
   'receive_amount',
   'receive_currency',
   'notes',
-  'plan_id',
 ].join(',');
 
 /**
@@ -1302,11 +1305,16 @@ export async function saveAllUserDataWithClient(
         const merged = mergeStoredLinks(toStoredLinks(data.transactions || []), remoteTxLinks, id => isTombstoned(id, tombstoneUnion));
         return Object.keys(merged).length > 0 ? merged : undefined;
       })(),
+      // Egress: this map used to carry a third copy of every receipt image
+      // (base64 dataUrl included), which made the single user_settings row ~1 MB
+      // and that whole row is downloaded on every pull. The image bytes already
+      // live in transaction_attachments and in the transaction row; only the
+      // metadata (name, size, type) belongs here.
       txAttachments: (() => {
         const attMap: Record<string, any[]> = {};
         (data.transactions || []).forEach(t => {
           if (t.attachments && t.attachments.length > 0) {
-            attMap[t.id] = t.attachments;
+            attMap[t.id] = t.attachments.map(a => ({ ...a, dataUrl: undefined }));
           }
         });
         return Object.keys(attMap).length > 0 ? attMap : undefined;
@@ -1614,8 +1622,12 @@ export async function saveTransactionAttachmentsToSupabase(
 
       const txAttachments = currSettings.txAttachments || {};
       if (attachments && attachments.length > 0) {
+        // Metadata only: the image bytes stay in transaction_attachments (and in
+        // the transaction row). Keeping a base64 copy here made user_settings
+        // ~1 MB, and every pull downloads that row.
+        const metadataOnly = attachments.map(a => ({ ...a, dataUrl: undefined }));
         idCandidates.forEach(candidate => {
-          txAttachments[candidate] = attachments;
+          txAttachments[candidate] = metadataOnly;
         });
       } else {
         idCandidates.forEach(candidate => {
