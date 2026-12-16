@@ -315,6 +315,81 @@ export async function rememberFingerprintAfterOwnWrite(
   }
 }
 
+/**
+ * Columns the pull needs from `transactions`.
+ *
+ * `attachments` is deliberately left out: it is a JSON copy of every receipt
+ * image (base64) that the table carries next to the dedicated
+ * transaction_attachments rows. On production it measured ~0.7 MB per 1000
+ * rows, over half of the whole pull. The attachments modal fetches the image
+ * bytes when it opens.
+ */
+const TX_PULL_COLUMNS = [
+  'id',
+  'user_id',
+  'date',
+  'title',
+  'amount',
+  'currency',
+  'category',
+  'account',
+  'type',
+  'to_account',
+  'installments',
+  'installment_number',
+  'total_installments',
+  'statement_close_date',
+  'transfer_amount',
+  'transfer_currency',
+  'receive_amount',
+  'receive_currency',
+  'notes',
+  'plan_id',
+].join(',');
+
+/**
+ * Fetch one attachment's image bytes on demand, for the attachments modal.
+ * Tries the dedicated table first and falls back to the transaction row's own
+ * `attachments` column, which is where older receipts live.
+ */
+export async function fetchAttachmentDataUrlFromSupabase(
+  txId: string,
+  attachmentId: string,
+): Promise<string | null> {
+  const client = getSupabaseClient();
+  if (!client || !attachmentId) return null;
+  try {
+    const { data: { session } } = await client.auth.getSession();
+    if (!session?.user) return null;
+    const userId = session.user.id;
+    const clean = txId.includes('_') ? txId.split('_').slice(1).join('_') : txId;
+    const idCandidates = Array.from(new Set([txId, clean, `${userId}_${clean}`]));
+
+    const { data: attRow } = await client
+      .from('transaction_attachments')
+      .select('data_url')
+      .eq('id', attachmentId)
+      .maybeSingle();
+    const fromTable = (attRow as any)?.data_url;
+    if (typeof fromTable === 'string' && fromTable) return fromTable;
+
+    const { data: txRow } = await client
+      .from('transactions')
+      .select('attachments')
+      .in('id', idCandidates)
+      .limit(1)
+      .maybeSingle();
+    const list = (txRow as any)?.attachments;
+    if (Array.isArray(list)) {
+      const hit = list.find((a: any) => a && a.id === attachmentId);
+      if (hit && typeof hit.dataUrl === 'string' && hit.dataUrl) return hit.dataUrl;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** Same as fetchUserDataFromSupabase with an injectable client (used by isolated round-trip tests). */
 export async function fetchUserDataWithClient(client: NonNullable<ReturnType<typeof getSupabaseClient>>): Promise<SupabaseUserData | null> {
   const { data: { session } } = await client.auth.getSession();
@@ -336,7 +411,11 @@ export async function fetchUserDataWithClient(client: NonNullable<ReturnType<typ
 
     const dbAttachmentsByTxId: Record<string, TransactionAttachment[]> = {};
     try {
-      const attRes = await client.from('transaction_attachments').select('*');
+      // Metadata only: `data_url` is the base64 image itself (~0.9 MB today) and
+      // the modal fetches it when it opens, so the pull stays small.
+      const attRes = await client
+        .from('transaction_attachments')
+        .select('id,transaction_id,name,size,original_size,type,created_at');
       if (attRes && attRes.data && Array.isArray(attRes.data)) {
         attRes.data.forEach((row: any) => {
           const txId = row.transaction_id;
@@ -348,7 +427,7 @@ export async function fetchUserDataWithClient(client: NonNullable<ReturnType<typ
               size: row.size,
               originalSize: row.original_size,
               type: row.type,
-              dataUrl: row.data_url,
+              dataUrl: undefined,
               uploadedAt: row.created_at,
             });
           }
@@ -386,7 +465,7 @@ export async function fetchUserDataWithClient(client: NonNullable<ReturnType<typ
         try {
           const res = await client
             .from('transactions')
-            .select('*', { count: 'exact' })
+            .select(TX_PULL_COLUMNS, { count: 'exact' })
             .order('date', { ascending: false })
             .order('id', { ascending: false })
             .range(from, to);

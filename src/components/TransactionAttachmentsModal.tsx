@@ -2,8 +2,8 @@ import React, { useState, useRef } from 'react';
 import { X, Upload, Trash2, Download, Eye, Paperclip, FileText, Check, AlertCircle, Loader2, Database, Sparkles } from 'lucide-react';
 import { Transaction, TransactionAttachment } from '../types';
 import { processAttachmentFile, formatFileSize, getReductionPercentage } from '../utils/attachmentCompression';
-import { saveTransactionAttachmentsToSupabase, deleteTransactionAttachmentFromSupabase } from '../services/supabaseSync';
-import { deleteAttachmentDataUrl } from '../utils/attachmentStorage';
+import { saveTransactionAttachmentsToSupabase, deleteTransactionAttachmentFromSupabase, fetchAttachmentDataUrlFromSupabase } from '../services/supabaseSync';
+import { deleteAttachmentDataUrl, persistAttachmentDataUrl, retrieveAttachmentDataUrl } from '../utils/attachmentStorage';
 
 interface TransactionAttachmentsModalProps {
   isOpen: boolean;
@@ -26,6 +26,7 @@ export const TransactionAttachmentsModal: React.FC<TransactionAttachmentsModalPr
   const [isProcessing, setIsProcessing] = useState(false);
   const [processingStatus, setProcessingStatus] = useState<string>('');
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [isHydrating, setIsHydrating] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Sync state if transaction prop changes
@@ -38,8 +39,58 @@ export const TransactionAttachmentsModal: React.FC<TransactionAttachmentsModalPr
     }
   }, [transaction]);
 
-  if (!isOpen || !transaction) return null;
+  // The cloud now hands over attachment metadata only: the base64 image is what
+  // made every sync pull multi-MB, so it is fetched when this modal opens.
+  // IndexedDB first, then Supabase, and the result is cached locally for the
+  // next open.
+  React.useEffect(() => {
+    if (!isOpen || !transaction) return;
+    const missing = (transaction.attachments || []).filter(a => !!a.id && !a.dataUrl);
+    if (missing.length === 0) return;
+    let cancelled = false;
+    setIsHydrating(true);
+    (async () => {
+      const resolved = new Map<string, string>();
+      for (const att of missing) {
+        try {
+          const local = await retrieveAttachmentDataUrl(att.id);
+          if (local) {
+            resolved.set(att.id, local);
+            continue;
+          }
+          const remote = await fetchAttachmentDataUrlFromSupabase(transaction.id, att.id);
+          if (remote) {
+            resolved.set(att.id, remote);
+            persistAttachmentDataUrl(att.id, remote).catch(() => {});
+          }
+        } catch {
+          // Leave it without bytes: the file stays listed with its name and size.
+        }
+      }
+      if (cancelled) return;
+      if (resolved.size > 0) {
+        const next = (transaction.attachments || []).map(a =>
+          a.id && resolved.has(a.id) ? { ...a, dataUrl: resolved.get(a.id) } : a
+        );
+        setAttachments(next);
+        onUpdateTransaction({ ...transaction, attachments: next });
+      }
+      setIsHydrating(false);
+    })();
+    return () => { cancelled = true; };
+  }, [isOpen, transaction]);
 
+  // Keep the preview pointed at the current version of the file, so an
+  // attachment whose bytes arrive after it was opened still renders.
+  React.useEffect(() => {
+    if (!previewAttachment) return;
+    const fresh = attachments.find(a => a.id === previewAttachment.id);
+    if (fresh && fresh.dataUrl && fresh.dataUrl !== previewAttachment.dataUrl) {
+      setPreviewAttachment(fresh);
+    }
+  }, [attachments, previewAttachment]);
+
+  if (!isOpen || !transaction) return null;
   const handleFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setErrorMsg(null);
@@ -286,11 +337,15 @@ export const TransactionAttachmentsModal: React.FC<TransactionAttachmentsModalPr
                         className="w-12 h-12 rounded-lg bg-slate-800/80 border border-slate-700/50 flex items-center justify-center shrink-0 overflow-hidden cursor-pointer hover:opacity-80 transition-opacity relative group/thumb"
                       >
                         {isImage(file.type) ? (
-                          <img 
-                            src={file.dataUrl} 
-                            alt={file.name} 
-                            className="w-full h-full object-cover"
-                          />
+                          file.dataUrl ? (
+                            <img 
+                              src={file.dataUrl} 
+                              alt={file.name} 
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <Loader2 className={`w-4 h-4 text-slate-400 ${isHydrating ? 'animate-spin' : ''}`} />
+                          )
                         ) : (
                           <FileText className="w-6 h-6 text-blue-400" />
                         )}
@@ -336,10 +391,11 @@ export const TransactionAttachmentsModal: React.FC<TransactionAttachmentsModalPr
                           <Eye className="w-4 h-4" />
                         </button>
                         <a
-                          href={file.dataUrl}
+                          href={file.dataUrl || undefined}
                           download={file.name}
-                          title="Download"
-                          className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition-colors"
+                          title={file.dataUrl ? 'Download' : 'Loading attachment...'}
+                          aria-disabled={!file.dataUrl}
+                          className={`p-1.5 rounded-lg transition-colors ${file.dataUrl ? 'text-slate-400 hover:text-white hover:bg-slate-800' : 'text-slate-600 pointer-events-none'}`}
                         >
                           <Download className="w-4 h-4" />
                         </a>
@@ -417,7 +473,12 @@ export const TransactionAttachmentsModal: React.FC<TransactionAttachmentsModalPr
 
             {/* Viewer Content */}
             <div className="p-4 flex items-center justify-center flex-1 overflow-auto bg-black/40 min-h-[300px]">
-              {isImage(previewAttachment.type) ? (
+              {!previewAttachment.dataUrl ? (
+                <div className="text-center p-8 text-slate-400 text-sm flex flex-col items-center gap-2">
+                  <Loader2 className="w-6 h-6 animate-spin" />
+                  Loading attachment...
+                </div>
+              ) : isImage(previewAttachment.type) ? (
                 <img
                   src={previewAttachment.dataUrl}
                   alt={previewAttachment.name}
